@@ -1,7 +1,7 @@
 <?php
 /**
  * models/EventoPersonal.php
- * Toda la lógica de negocio de marcaciones (Estructura Real de BD)
+ * Toda la lógica de negocio de marcaciones (Estructura Real de BD Optimizada)
  */
 
 class EventoPersonal
@@ -22,105 +22,121 @@ class EventoPersonal
     }
 
     /**
-     * Determina con precisión matemática el siguiente tipo de evento laboral para un trabajador
+     * Determina el siguiente tipo de evento laboral basándose de forma dinámica 
      */
-    public static function siguienteEventoLaboral(int $idTrabajador, string $fecha = null): string|null
+    public static function siguienteEventoLaboral(int $idTrabajador): string|null
     {
-        $fecha = $fecha ?? date('Y-m-d');
-        
-        // ⚠️ CORRECCIÓN 1: Extraemos el historial completo del día ordenado por hora
-        // Se cambió INGRESO_BREAK por REGRESO_BREAK para que coincida con tu base de datos
-        $sql = "SELECT tipo_evento FROM eventos_personal
-                WHERE id_trabajador = ? AND DATE(fecha_hora) = ?
-                  AND tipo_evento IN ('INGRESO','SALIDA_BREAK','REGRESO_BREAK','SALIDA_TRABAJO')
-                ORDER BY fecha_hora ASC";
+        $listaTipos = self::TIPOS_LABORALES;
+        $tiposQuery = "'" . implode("','", $listaTipos) . "'";
+
+        $sql = "SELECT tipo_evento, fecha_hora FROM eventos_personal
+                WHERE id_trabajador = ? 
+                  AND tipo_evento IN ($tiposQuery)
+                ORDER BY fecha_hora DESC LIMIT 1";
                 
-        $marcaciones = Database::fetchAll($sql, [$idTrabajador, $fecha]);
+        $ultimoEvento = Database::fetchOne($sql, array($idTrabajador));
 
-        if (empty($marcaciones)) return 'INGRESO';
-
-        // Mapeamos las marcaciones existentes en un array plano
-        $historial = array_column($marcaciones, 'tipo_evento');
-
-        // ── BLINDAJE DE SALIDA ANTICIPADA ──
-        // Si el trabajador ya tiene guardado un 'REGRESO_BREAK' hoy,
-        // el sistema sabe con certeza que el único paso pendiente es la SALIDA definitiva.
-        if (in_array('REGRESO_BREAK', $historial)) {
-            if (in_array('SALIDA_TRABAJO', $historial)) {
-                return null; // Jornada ya cerrada
-            }
-            return 'SALIDA_TRABAJO'; // Desbloquea el escaneo anticipado (Ej: 14:54)
+        if (!$ultimoEvento) {
+            return 'INGRESO';
         }
 
-        // Si no ha llegado al regreso de break, evaluamos el último paso de la secuencia
-        $ultimoEvento = end($historial);
+        $timeUltimo = strtotime($ultimoEvento['fecha_hora']);
+        $horasDesdeUltimo = (time() - $timeUltimo) / 3600;
 
-        return match($ultimoEvento) {
+        // CASO ESPECIAL: Turno Día Corto + Turno Noche el mismo día
+        if ($ultimoEvento['tipo_evento'] === 'SALIDA_TRABAJO' && $horasDesdeUltimo > 3) {
+            return 'INGRESO';
+        }
+
+        // REINICIO GENERAL POR AUSENCIA LARGA
+        if ($horasDesdeUltimo > 9) {
+            return 'INGRESO';
+        }
+
+        // FLEXIBILIDAD EN TURNO NOCHE
+        $horaActual = (int)date('H');
+        $esHorarioCenaNocturna = ($horaActual >= 23 || $horaActual <= 4);
+
+        if ($esHorarioCenaNocturna) {
+            if ($ultimoEvento['tipo_evento'] === 'INGRESO') {
+                return 'SALIDA_BREAK';
+            }
+            if ($ultimoEvento['tipo_evento'] === 'SALIDA_BREAK') {
+                return 'REGRESO_BREAK';
+            }
+        }
+
+        // SECUENCIA ESTÁNDAR COMPATIBLE
+        return match($ultimoEvento['tipo_evento']) {
             'INGRESO'        => 'SALIDA_BREAK',
             'SALIDA_BREAK'   => 'REGRESO_BREAK',
             'REGRESO_BREAK'  => 'SALIDA_TRABAJO',
-            'SALIDA_TRABAJO' => null,
-            default          => null,
+            'SALIDA_TRABAJO' => 'INGRESO',
+            default          => 'INGRESO',
         };
     }
 
     /**
      * Registra un evento para un trabajador
      */
-    public static function registrar(
-        int    $idTrabajador,
-        string $tipoEvento,
-        string $observacion = ''
-    ): array {
+    public static function registrar(int $idTrabajador, string $tipoEvento, string $observacion = ''): array 
+    {
         $fechaHora = date('Y-m-d H:i:s');
         $fecha     = date('Y-m-d');
 
-        // Verificar duplicado
-        $existe = Database::fetchOne(
-            "SELECT id_evento FROM eventos_personal
-             WHERE id_trabajador = ? AND DATE(fecha_hora) = ? AND tipo_evento = ?",
-            [$idTrabajador, $fecha, $tipoEvento]
-        );
-        if ($existe) {
-            $label = self::labelTipo($tipoEvento);
-            return ['ok' => false, 'error' => "Ya registró $label hoy."];
-        }
-
-        // Validar secuencia laboral e inyectar el Cooldown de 5 minutos
+        // 1. Validaciones exclusivas para TIPOS LABORALES
         if (in_array($tipoEvento, self::TIPOS_LABORALES)) {
             
-            // ⚠️ CORRECCIÓN 2: Validamos la secuencia lógica de asistencia antes de insertar
-            $esperado = self::siguienteEventoLaboral($idTrabajador, $fecha);
+            // 🛑 SHIELD ANTI-DOBLE ESCANEO RÁPIDO (Corregido usando la hora de PHP)
+            $listaTipos = self::TIPOS_LABORALES;
+            $tiposQuery = "'" . implode("','", $listaTipos) . "'";
+            
+            $ultimoMovimientoRapido = Database::fetchOne(
+                "SELECT tipo_evento, fecha_hora 
+                 FROM eventos_personal
+                 WHERE id_trabajador = ? 
+                   AND tipo_evento IN ($tiposQuery)
+                   AND fecha_hora >= ? - INTERVAL 1 MINUTE
+                 ORDER BY fecha_hora DESC LIMIT 1",
+                [$idTrabajador, $fechaHora]
+            );
+
+            if ($ultimoMovimientoRapido) {
+                return [
+                    'ok'    => false,
+                    'error' => "⚠️ ¡Doble escaneo detectado! Procesaste un evento laboral hace unos segundos."
+                ];
+            }
+            
+            // ── Validación de secuencia lógica ──
+            $esperado = self::siguienteEventoLaboral($idTrabajador);
             if ($esperado !== $tipoEvento) {
-                if ($esperado === null) {
-                    return ['ok' => false, 'error' => 'Jornada laboral ya completada hoy.'];
-                }
                 return [
                     'ok'    => false,
                     'error' => 'Secuencia inválida. Se esperaba: ' . self::labelTipo($esperado),
                 ];
             }
 
-            // Buscamos si existe alguna marcación hace menos de 5 minutos usando funciones nativas de MySQL
-            $duplicadoRapido = Database::fetchOne(
-                "SELECT tipo_evento, TIME(fecha_hora) as hora_reg 
-                 FROM eventos_personal
-                 WHERE id_trabajador = ? 
-                   AND DATE(fecha_hora) = ?
-                   AND fecha_hora >= NOW() - INTERVAL 5 MINUTE
-                 ORDER BY fecha_hora DESC LIMIT 1",
-                [$idTrabajador, $fecha]
-            );
-
-            if ($duplicadoRapido) {
-                $labelUltimo = self::labelTipo($duplicadoRapido['tipo_evento']);
-                return [
-                    'ok'    => false,
-                    'error' => "⚠️ ¡Escaneo rápido! Ya registraste '{$labelUltimo}' hace menos de 5 minutos (a las {$duplicadoRapido['hora_reg']})."
-                ];
+            // Duplicados por JORNADA (desde el último INGRESO), no por día calendario:
+            // así el turno noche de un trabajador con doble turno no choca con su turno día.
+            if ($tipoEvento !== 'INGRESO') {
+                $existe = Database::fetchOne(
+                    "SELECT id_evento FROM eventos_personal
+                     WHERE id_trabajador = ? AND tipo_evento = ?
+                       AND fecha_hora > COALESCE(
+                           (SELECT MAX(i.fecha_hora) FROM eventos_personal i
+                            WHERE i.id_trabajador = ? AND i.tipo_evento = 'INGRESO'),
+                           '1000-01-01')",
+                    [$idTrabajador, $tipoEvento, $idTrabajador]
+                );
+                if ($existe) {
+                    $label = self::labelTipo($tipoEvento);
+                    return ['ok' => false, 'error' => "Ya registró $label en esta jornada."];
+                }
             }
         }
 
+        // 2. Inserción en la Base de Datos
         Database::query(
             "INSERT INTO eventos_personal (id_trabajador, fecha_hora, tipo_evento, observacion)
              VALUES (?, ?, ?, ?)",
@@ -136,13 +152,12 @@ class EventoPersonal
     }
 
     /**
-     * Registra evento de comedor para un visitante (Apoya a tu tabla real consumo_visitantes)
+     * Registra evento de comedor para un visitante
      */
     public static function registrarVisitante(int $idVisitante, string $tipoEvento): array
     {
         $fecha = date('Y-m-d');
 
-        // ⚠️ CORRECCIÓN 3: Apunta a tu tabla e índice real de consumos consumo_visitantes
         $existe = Database::fetchOne(
             "SELECT id_consumo FROM consumo_visitantes
              WHERE id_visitante = ? AND DATE(fecha_hora) = ? AND tipo_comida = ?",
@@ -161,19 +176,22 @@ class EventoPersonal
     }
 
     /**
-     * Calcula horas trabajadas para una fecha y trabajador de forma dinámica desde eventos_personal
+     * Calcula horas trabajadas de forma segura (Compatible con SQL estándar si las marcas son limpias)
      */
     public static function calcularHoras(int $idTrabajador, string $fecha): array
     {
-        // ⚠️ CORRECCIÓN 4: Eliminada la consulta a la tabla config_sistema e inyectada la constante global
+        if (!defined('HORAS_PROGRAMADAS_DEFAULT')) {
+            define('HORAS_PROGRAMADAS_DEFAULT', 8.0);
+        }
         $horasProg = HORAS_PROGRAMADAS_DEFAULT;
 
-        // Calculamos las marcas de tiempo agrupadas en vivo directo desde la tabla eventos_personal
+        // NOTA: Esta query asume marcas en el mismo día. Para turno noche real cruzado, 
+        // se debe buscar por el ID del bloque de jornada.
         $row = Database::fetchOne(
             "SELECT 
                 ROUND((
-                    IFNULL(TIMESTAMPDIFF(MINUTE, MAX(CASE WHEN tipo_evento = 'INGRESO' THEN fecha_hora END), MAX(CASE WHEN tipo_evento = 'SALIDA_TRABAJO' THEN fecha_hora END)), 0) - 
-                    IFNULL(TIMESTAMPDIFF(MINUTE, MAX(CASE WHEN tipo_evento = 'SALIDA_BREAK' THEN fecha_hora END), MAX(CASE WHEN tipo_evento = 'REGRESO_BREAK' THEN fecha_hora END)), 0)
+                    IFNULL(TIMESTAMPDIFF(MINUTE, MIN(CASE WHEN tipo_evento = 'INGRESO' THEN fecha_hora END), MAX(CASE WHEN tipo_evento = 'SALIDA_TRABAJO' THEN fecha_hora END)), 0) - 
+                    IFNULL(TIMESTAMPDIFF(MINUTE, MIN(CASE WHEN tipo_evento = 'SALIDA_BREAK' THEN fecha_hora END), MAX(CASE WHEN tipo_evento = 'REGRESO_BREAK' THEN fecha_hora END)), 0)
                 ) / 60, 2) AS horas_netas
              FROM eventos_personal 
              WHERE id_trabajador = ? AND DATE(fecha_hora) = ?",

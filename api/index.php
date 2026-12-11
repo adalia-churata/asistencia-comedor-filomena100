@@ -426,76 +426,249 @@ if ($resource === 'comedor' && $method === 'GET') {
 // ═══════════════════════════════════════════════════════════════
 //  GET /api/asistencia
 // ═══════════════════════════════════════════════════════════════
+
 if ($resource === 'asistencia' && $method === 'GET') {
     $desde  = qp('desde', date('Y-m-d'));
     $hasta  = qp('hasta', date('Y-m-d'));
     $area   = qp('area');
     $trabId = qp('trabajador');
 
-    // Evaluamos el turno analizando en vivo la hora de la marcación 'INGRESO'
-    $sql = "SELECT 
-                DATE(ep.fecha_hora) AS fecha,
-                t.id_trabajador,
-                t.nombre_completo,
-                t.dni,
-                t.empresa,
-                t.cargo,
-                a.nombre_area,
-                MAX(CASE WHEN ep.tipo_evento = 'INGRESO' THEN ep.fecha_hora END) AS hora_ingreso,
-                MAX(CASE WHEN ep.tipo_evento = 'SALIDA_BREAK' THEN ep.fecha_hora END) AS hora_salida_break,
-                MAX(CASE WHEN ep.tipo_evento = 'REGRESO_BREAK' THEN ep.fecha_hora END) AS hora_ingreso_break,
-                MAX(CASE WHEN ep.tipo_evento = 'SALIDA_TRABAJO' THEN ep.fecha_hora END) AS hora_salida_trabajo,
-                
-                -- ⚠️ EVALUACIÓN DE TURNO DINÁMICO: Si el ingreso fue tarde/noche, lee el turno correspondiente.
-                -- Mapeamos 11.00 de forma fija ya que ambos turnos en tu tabla exigen 11 horas netas.
-                11.00 AS horas_programadas,
-                
-                -- Cálculo matemático exacto de horas netas trabajadas (minutos totales menos minutos break)
-                ROUND((
-                    IFNULL(TIMESTAMPDIFF(MINUTE, 
-                        MAX(CASE WHEN ep.tipo_evento = 'INGRESO' THEN ep.fecha_hora END), 
-                        MAX(CASE WHEN ep.tipo_evento = 'SALIDA_TRABAJO' THEN ep.fecha_hora END)
-                    ), 0) - 
-                    IFNULL(TIMESTAMPDIFF(MINUTE, 
-                        MAX(CASE WHEN ep.tipo_evento = 'SALIDA_BREAK' THEN ep.fecha_hora END), 
-                        MAX(CASE WHEN ep.tipo_evento = 'REGRESO_BREAK' THEN ep.fecha_hora END)
-                    ), 0)
-                ) / 60, 2) AS horas_netas,
-                
-                -- Calculamos la diferencia contra las 11 horas programadas del turno ejecutado
-                ROUND(((
-                    IFNULL(TIMESTAMPDIFF(MINUTE, 
-                        MAX(CASE WHEN ep.tipo_evento = 'INGRESO' THEN ep.fecha_hora END), 
-                        MAX(CASE WHEN ep.tipo_evento = 'SALIDA_TRABAJO' THEN ep.fecha_hora END)
-                    ), 0) - 
-                    IFNULL(TIMESTAMPDIFF(MINUTE, 
-                        MAX(CASE WHEN ep.tipo_evento = 'SALIDA_BREAK' THEN ep.fecha_hora END), 
-                        MAX(CASE WHEN ep.tipo_evento = 'REGRESO_BREAK' THEN ep.fecha_hora END)
-                    ), 0)
-                ) / 60) - 11.00, 2) AS diferencia_horas
-                
-            FROM eventos_personal ep
-            JOIN trabajadores t ON t.id_trabajador = ep.id_trabajador
-            JOIN areas a ON a.id_area = t.id_area
-            WHERE ep.tipo_evento IN ('INGRESO', 'SALIDA_BREAK', 'REGRESO_BREAK', 'SALIDA_TRABAJO')
-              AND DATE(ep.fecha_hora) BETWEEN ? AND ?";
-            
     $p = [$desde, $hasta];
-    if ($area)   { $sql .= " AND t.id_area = ?"; $p[] = $area; }
-    if ($trabId) { $sql .= " AND ep.id_trabajador = ?"; $p[] = $trabId; }
-    
-    $sql .= " GROUP BY DATE(ep.fecha_hora), t.id_trabajador 
-              ORDER BY DATE(ep.fecha_hora) DESC, t.nombre_completo ASC LIMIT 2000";
-              
+    $filtroTrab = '';
+    if ($trabId) { $filtroTrab = ' AND e.id_trabajador = ?'; $p[] = $trabId; }
+
+    $sql = "WITH ing AS (
+                SELECT e.id_evento AS id_ingreso, e.id_trabajador, e.fecha_hora AS hora_ingreso, e.observacion,
+                       LEAST(
+                         COALESCE((SELECT MIN(n.fecha_hora) FROM eventos_personal n
+                                   WHERE n.id_trabajador = e.id_trabajador AND n.tipo_evento = 'INGRESO'
+                                     AND n.fecha_hora > e.fecha_hora),
+                                  e.fecha_hora + INTERVAL 16 HOUR),
+                         e.fecha_hora + INTERVAL 16 HOUR) AS limite
+                FROM eventos_personal e
+                WHERE e.tipo_evento = 'INGRESO'
+                  AND e.fecha_hora >= ? AND e.fecha_hora < DATE_ADD(?, INTERVAL 1 DAY) $filtroTrab
+            ), sal AS (
+                SELECT ing.*,
+                       (SELECT s.id_evento FROM eventos_personal s
+                        WHERE s.id_trabajador = ing.id_trabajador AND s.tipo_evento = 'SALIDA_TRABAJO'
+                          AND s.fecha_hora > ing.hora_ingreso AND s.fecha_hora < ing.limite
+                        ORDER BY s.fecha_hora LIMIT 1) AS id_salida_trabajo
+                FROM ing
+            ), j AS (
+                SELECT sal.*, st.fecha_hora AS hora_salida_trabajo,
+                       (SELECT b.id_evento FROM eventos_personal b
+                        WHERE b.id_trabajador = sal.id_trabajador AND b.tipo_evento = 'SALIDA_BREAK'
+                          AND b.fecha_hora > sal.hora_ingreso AND b.fecha_hora < COALESCE(st.fecha_hora, sal.limite)
+                        ORDER BY b.fecha_hora LIMIT 1) AS id_salida_break,
+                       (SELECT b.id_evento FROM eventos_personal b
+                        WHERE b.id_trabajador = sal.id_trabajador AND b.tipo_evento = 'REGRESO_BREAK'
+                          AND b.fecha_hora > sal.hora_ingreso AND b.fecha_hora < COALESCE(st.fecha_hora, sal.limite)
+                        ORDER BY b.fecha_hora LIMIT 1) AS id_regreso_break
+                FROM sal
+                LEFT JOIN eventos_personal st ON st.id_evento = sal.id_salida_trabajo
+            )
+            SELECT DATE(j.hora_ingreso) AS fecha,
+                   j.id_ingreso, j.id_salida_break, j.id_regreso_break, j.id_salida_trabajo,
+                   t.id_trabajador, t.nombre_completo, t.dni, t.empresa, t.cargo, a.nombre_area,
+                   j.hora_ingreso,
+                   sb.fecha_hora AS hora_salida_break,
+                   rb.fecha_hora AS hora_ingreso_break,
+                   j.hora_salida_trabajo,
+                   j.observacion,
+                   ROUND(GREATEST(0,
+                       TIMESTAMPDIFF(MINUTE, j.hora_ingreso, j.hora_salida_trabajo)
+                       - IFNULL(TIMESTAMPDIFF(MINUTE, sb.fecha_hora, rb.fecha_hora), 0)
+                   ) / 60, 2) AS horas_netas
+            FROM j
+            JOIN trabajadores t ON t.id_trabajador = j.id_trabajador
+            JOIN areas a ON a.id_area = t.id_area
+            LEFT JOIN eventos_personal sb ON sb.id_evento = j.id_salida_break
+            LEFT JOIN eventos_personal rb ON rb.id_evento = j.id_regreso_break
+            WHERE 1 = 1";
+
+    if ($area) { $sql .= " AND t.id_area = ?"; $p[] = $area; }
+
+    $sql .= " ORDER BY fecha DESC, t.nombre_completo ASC, j.hora_ingreso ASC LIMIT 2000";
+
     $rows = Database::fetchAll($sql, $p);
 
-    // Clasificamos de forma dinámica si las horas fueron extras o deficitarias
+    $consolidadoDiario = [];
+    $turnosProcesados  = [];
+
     foreach ($rows as &$r) {
-        $r['diferencia'] = $r['diferencia_horas'];
-        $r['tipo_diferencia'] = $r['diferencia_horas'] >= 0 ? 'extra' : 'deficitaria';
+        $r['horas_netas'] = (float)$r['horas_netas'];
+
+        if (!$r['hora_ingreso'] || !$r['hora_salida_trabajo']) {
+            $r['horas_netas'] = 0.00;
+        }
+
+        $diaTrabajadorKey = "{$r['fecha']}_{$r['id_trabajador']}";
+
+        // Doble turno: las 11 h programadas se cuentan una sola vez por día
+        if (!isset($turnosProcesados[$diaTrabajadorKey])) {
+            $r['horas_programadas'] = 11.00;
+            $turnosProcesados[$diaTrabajadorKey] = true;
+        } else {
+            $r['horas_programadas'] = 0.00;
+        }
+
+        if (!isset($consolidadoDiario[$diaTrabajadorKey])) {
+            $consolidadoDiario[$diaTrabajadorKey] = ['horas_netas' => 0.00, 'horas_programadas' => 11.00];
+        }
+        $consolidadoDiario[$diaTrabajadorKey]['horas_netas'] += $r['horas_netas'];
+
+        $diferencia = $r['horas_netas'] - (float)$r['horas_programadas'];
+        $r['diferencia_horas'] = round($diferencia, 2);
+        $r['diferencia']       = abs(round($diferencia, 2));
+        $r['tipo_diferencia']  = $diferencia >= 0 ? 'extra' : 'deficitaria';
+
+        $r['observacion_automatica'] = '';
+        $horaIngreso = (int)substr($r['hora_ingreso'], 11, 2);
+        if ($horaIngreso >= 18 || $horaIngreso < 5) {
+            $r['observacion_automatica'] = 'Turno Noche';
+        }
     }
-    
-    Response::success($rows);
+    unset($r);
+
+    $totalHorasExtras    = 0.00;
+    $totalHorasFaltantes = 0.00;
+    foreach ($consolidadoDiario as $dia) {
+        $balance = $dia['horas_netas'] - $dia['horas_programadas'];
+        if ($balance > 0)      $totalHorasExtras    += $balance;
+        elseif ($balance < 0)  $totalHorasFaltantes += abs($balance);
+    }
+    $balanceNeto = $totalHorasExtras - $totalHorasFaltantes;
+
+    Response::success([
+        'registros' => $rows,
+        'resumen' => [
+            'total_extras'    => round($totalHorasExtras, 2),
+            'total_faltantes' => round($totalHorasFaltantes, 2),
+            'balance_neto'    => round($balanceNeto, 2),
+            'estado_balance'  => $balanceNeto >= 0 ? 'A favor' : 'En contra'
+        ]
+    ]);
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  EDITAR UNA JORNADA (POST /api/asistencia/editar)
+//  Recibe id_ingreso: solo se tocan las marcas de ESA jornada.
+//  No borra comidas ni la otra jornada del mismo día.
+//  Turno noche: si una hora es menor que la anterior, se guarda en el
+//  día siguiente (19:00 → 00:30 → 01:30 → 06:30).
+// ═══════════════════════════════════════════════════════════════
+if ($resource === 'asistencia/editar' && $method === 'POST') {
+    $idIngreso = (int)($body['id_ingreso'] ?? 0);
+    $obs       = mb_strtoupper(trim($body['observacion'] ?? ''), 'UTF-8');
+    $horas = [
+        'INGRESO'        => trim($body['hora_ingreso'] ?? ''),
+        'SALIDA_BREAK'   => trim($body['hora_salida_break'] ?? ''),
+        'REGRESO_BREAK'  => trim($body['hora_ingreso_break'] ?? ''),
+        'SALIDA_TRABAJO' => trim($body['hora_salida_trabajo'] ?? ''),
+    ];
+
+    if (!$idIngreso) Response::error('Falta identificar la jornada. Recarga la página (Ctrl+F5) e intenta de nuevo.');
+    if ($horas['INGRESO'] === '') Response::error('La hora de ingreso es obligatoria.');
+    foreach ($horas as $tipo => $h) {
+        if ($h !== '' && !preg_match('/^([01]\d|2[0-3]):[0-5]\d$/', $h)) Response::error("Hora inválida: $h");
+    }
+    if (($horas['SALIDA_BREAK'] === '') !== ($horas['REGRESO_BREAK'] === '')) {
+        Response::error('La salida y el retorno de break van juntos: llena los dos o deja los dos vacíos.');
+    }
+
+    $ing = Database::fetchOne(
+        "SELECT id_evento, id_trabajador, fecha_hora FROM eventos_personal WHERE id_evento = ? AND tipo_evento = 'INGRESO'",
+        [$idIngreso]
+    );
+    if (!$ing) Response::notFound('La jornada ya no existe. Recarga la lista.');
+
+    $idTrab       = (int)$ing['id_trabajador'];
+    $fechaJornada = substr($ing['fecha_hora'], 0, 10);
+
+    // 1. Marcas actuales de ESTA jornada: desde su INGRESO hasta el siguiente INGRESO (máx. 16 h)
+    $sigIngreso = Database::fetchOne(
+        "SELECT MIN(fecha_hora) AS f FROM eventos_personal
+         WHERE id_trabajador = ? AND tipo_evento = 'INGRESO' AND fecha_hora > ?",
+        [$idTrab, $ing['fecha_hora']]
+    )['f'] ?? null;
+    $limite = date('Y-m-d H:i:s', strtotime($ing['fecha_hora'] . ' +16 hours'));
+    if ($sigIngreso && $sigIngreso < $limite) $limite = $sigIngreso;
+
+    $marcasJornada = Database::fetchAll(
+        "SELECT id_evento FROM eventos_personal
+         WHERE id_trabajador = ? AND tipo_evento IN ('SALIDA_BREAK','REGRESO_BREAK','SALIDA_TRABAJO')
+           AND fecha_hora > ? AND fecha_hora < ?",
+        [$idTrab, $ing['fecha_hora'], $limite]
+    );
+    $idsBorrar = array_map(fn($m) => (int)$m['id_evento'], $marcasJornada);
+
+    // 2. Nuevas fechas-hora encadenadas (si la hora es menor a la anterior → día siguiente)
+    $nuevas = [];
+    $prev   = null;
+    foreach ($horas as $tipo => $h) {
+        if ($h === '') continue;
+        $ts = strtotime("$fechaJornada $h:00");
+        while ($prev !== null && $ts <= $prev) $ts = strtotime('+1 day', $ts);
+        $nuevas[$tipo] = $ts;
+        $prev = $ts;
+    }
+    if ($prev - $nuevas['INGRESO'] > 16 * 3600) {
+        Response::error('La jornada quedaría de más de 16 horas. Revisa las horas ingresadas.');
+    }
+    $inicio = date('Y-m-d H:i:s', $nuevas['INGRESO']);
+    $fin    = date('Y-m-d H:i:s', $prev);
+
+    // 3. No debe chocar con otra jornada del mismo trabajador
+    $idsPropios = array_merge([$idIngreso], $idsBorrar);
+    $ph = implode(',', array_fill(0, count($idsPropios), '?'));
+    $choque = Database::fetchOne(
+        "SELECT tipo_evento, fecha_hora FROM eventos_personal
+         WHERE id_trabajador = ? AND tipo_evento IN ('INGRESO','SALIDA_BREAK','REGRESO_BREAK','SALIDA_TRABAJO')
+           AND fecha_hora BETWEEN ? AND ? AND id_evento NOT IN ($ph)
+         ORDER BY fecha_hora LIMIT 1",
+        array_merge([$idTrab, $inicio, $fin], $idsPropios)
+    );
+    if ($choque) {
+        Response::conflict('Las horas se cruzan con otra jornada de este trabajador ('
+            . EventoPersonal::labelTipo($choque['tipo_evento']) . ' del ' . $choque['fecha_hora'] . ').');
+    }
+
+    // 4. Guardar todo junto (si algo falla, no se pierde nada)
+    $pdo = Database::getInstance();
+    try {
+        $pdo->beginTransaction();
+
+        // El INGRESO conserva su id: la jornada sigue siendo la misma
+        Database::query(
+            "UPDATE eventos_personal SET fecha_hora = ?, observacion = ? WHERE id_evento = ?",
+            [$inicio, $obs ?: null, $idIngreso]
+        );
+
+        if ($idsBorrar) {
+            $phB = implode(',', array_fill(0, count($idsBorrar), '?'));
+            Database::query("DELETE FROM eventos_personal WHERE id_evento IN ($phB)", $idsBorrar);
+        }
+
+        foreach (['SALIDA_BREAK', 'REGRESO_BREAK', 'SALIDA_TRABAJO'] as $tipo) {
+            if (!isset($nuevas[$tipo])) continue;
+            Database::query(
+                "INSERT INTO eventos_personal (id_trabajador, tipo_evento, fecha_hora, observacion) VALUES (?, ?, ?, ?)",
+                [$idTrab, $tipo, date('Y-m-d H:i:s', $nuevas[$tipo]), $obs ?: null]
+            );
+        }
+
+        $pdo->commit();
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        Response::error('No se pudo guardar la edición: ' . $e->getMessage(), 500);
+    }
+
+    Response::success([
+        'id_ingreso' => $idIngreso,
+        'ingreso'    => $inicio,
+        'salida'     => isset($nuevas['SALIDA_TRABAJO']) ? date('Y-m-d H:i:s', $nuevas['SALIDA_TRABAJO']) : null,
+    ], 'Jornada actualizada correctamente.');
 }
 
 // ═══════════════════════════════════════════════════════════════
